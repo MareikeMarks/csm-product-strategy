@@ -40,6 +40,8 @@ The skill always runs for the person triggering it — never for someone else, n
    GROUP BY csm_name, csm_manager_name, service_model, csm_region
    LIMIT 1
    ```
+
+   ⚠️ **Parameter-binding gotcha:** The `dw_query` tool in Qlaw **does not support named parameters** (`@csm_name` etc.) — it returns `"Named parameters are not supported"`. Interpolate the value into the SQL string after **strict sanitization**: strip everything except letters, spaces, hyphens, periods, apostrophes (names only), then wrap in single quotes and escape any embedded quote. For IDs (account_id etc.), allow only `[A-Za-z0-9_-]`. Never accept raw user input into SQL without this scrub.
 3. If `fullName` doesn't match any `csm_name`, try variations (first.last → "First Last"). If still no match, ask: "I don't see a portfolio assigned to {fullName}. Are you running this for another CSM, or is your assignment not yet synced?" — then run with their answer or stop.
 4. If a manager is running it (e.g. Elena Garcia appears as `csm_manager_name` but not `csm_name`), ask which CSM on their team to pull for. Never silently aggregate across a team.
 
@@ -69,7 +71,10 @@ JOIN `shopify-dw.sales.sales_account_customer_success_manager_assignment` a
 WHERE LOWER(a.csm_name) = LOWER(@csm_name)
   AND a.valid_from <= CURRENT_DATE() AND a.valid_to >= CURRENT_DATE()
   AND (LOWER(s.domain_clean) IN UNNEST(@domains)
-       OR LOWER(s.website) LIKE ANY (SELECT CONCAT('%', d, '%') FROM UNNEST(@domains) d))
+       OR EXISTS (
+         SELECT 1 FROM UNNEST(@domains) d
+         WHERE LOWER(s.website) LIKE CONCAT('%', d, '%')
+       ))
 ```
 
 If a meeting has no matching account in the portfolio:
@@ -110,6 +115,12 @@ Pull the last **90 days** of:
 
 4. **Email subjects + cleaned bodies** — `shopify-dw.sales.sales_emails` where `primary_salesforce_account_id = @account_id` and `delivered_at >= 90 days ago`. Only outbound or two-way threads (skip scale outreach: `is_scale_outreach = FALSE`).
 
+   ⚠️ **IAP-role access limitation:** `subject` / `cleaned_subject` / `body` are protected by the `SHOPIFY_PRIVACY_ANNOTATIONS : MESSAGE_CONTENTS` policy tag. CSMs running via IAP (most of us) will get `403 Access Denied` on these columns. **Always try the query first** — if it fails with the privacy-tag error, fall back to:
+   - Source #5 (touchpoint rollup) for coverage-only signal, and
+   - Query just the non-content columns: `delivered_at`, `is_inbound`, `is_scale_outreach`, `primary_salesforce_account_id`, thread/counterpart IDs — to know *that* email happened without *what* it said.
+   
+   Document the degraded corpus in the output caveat block so the CSM knows de-dupe is call-only.
+
 5. **Touchpoint rollup** — `shopify-dw.sales.sales_account_touchpoints` for coverage sanity check.
 
 **Live fallback via Google Calendar** — for very recent meetings (last 48 hours) that may not be in BigQuery yet, fetch the calendar event directly. Google Meet attaches the transcript doc, recording, and AI summary to the event. Call `events.get` with the event ID, then read `conferenceData.notes` or the attached Drive doc via `drive.files.get` + `documents.get`. Use `drive.readonly` scope.
@@ -126,30 +137,60 @@ Three sources, all pulled fresh each run:
    - `title`, `summary`, `whyItMatters`
    - `requestType` (Forced Change / Early Access / New Product / Geo Expansion / Adoption / Pricing)
    - `regions`, `serviceModels` — filter by the CSM's region (EMEA) and service model (Large)
-   - `status` — keep only `In Progress`, `Upcoming`, `Active`. Skip `Done`/`Completed`.
+   - `status` — **keep only** `In Execution`, `Approved`, `In Progress`, `Upcoming`, `Active`. **Drop** `Done`, `Completed`, `On Hold`, `Deferred / Declined`, `Inbox`, `In Triage` (these are either already-shipped or not-yet-ready; surfacing them generates noisy talking points that don't have an engagement plan the CSM can action). Also respect `displayMode: "completed"`.
    - `msmStartDate`/`msmEndDate` — keep items active this week or launching in the next 4 weeks
    - `engagementPlanLink`, `slackChannel` — include in output
 
-2. **Shopify Changelog** — fetch `https://shopify.dev/changelog/feed.xml`. Parse the RSS. Keep entries from the last **14 days**. Each entry has `title`, `description`, `pubDate`, `link`, and category tags.
+2. **Shopify Merchant Changelog** — fetch `https://changelog.shopify.com/feed`. This is the **merchant-facing** product changelog (Checkout, POS, Analytics, B2B, etc.) — **not** `shopify.dev/changelog` which is the API/developer changelog and irrelevant to most CSM conversations. The feed is **~1.6MB** of XML — don't JSON-parse or DOM-parse the whole thing. Fetch with `save_as`, then:
+   1. Split on `</item>` and keep only entries whose `<pubDate>` falls in the last 14 days (regex match on the first ~500 chars of each chunk).
+   2. Parse *just* the surviving entries to extract `title`, `description` (CDATA), `pubDate`, `link`, `<category>` tags (Checkout, POS, Markets, B2B, Analytics, etc. — match these to merchant attributes).
 
 3. **CSM Pulse** — per-merchant Pulse page at `https://csm-pulse.quick.shopify.io/?account={account_id}` (the Pulse app generates AI summaries per merchant on demand, not a static feed). Include a direct link per merchant in the output so the CSM can deep-dive if a talking point lands.
 
-### Step 7. Rank & filter talking points per merchant
+### Step 6.5. Applicability lookup via canonical data tables (MANDATORY — run before Step 7)
 
-For each matched merchant, score each candidate talking point:
+For every candidate talking point from Step 6, look up its **canonical BigQuery table** in [references/applicability-tables.md](references/applicability-tables.md) and run the applicability query for each matched merchant's shop(s).
 
-**Relevance score (0-10):**
+**This step is non-negotiable.** Call transcripts lie or omit. Merchants say "we migrated" when they haven't; they forget which payment providers are live; they describe intent ("we want B2B") when the data says "they already have B2B GMV". The data tables are the source of truth.
+
+**Procedure:**
+1. Resolve each merchant's shop IDs: `sales_accounts.primary_shop_id` + fan out by `organization_id` for multi-store orgs.
+2. For each candidate talking point, classify its **premise** (what the merchant must be doing/using for the point to matter).
+3. Look the premise up in [references/applicability-tables.md](references/applicability-tables.md).
+4. Run the canonical query for that premise against the merchant's shop IDs.
+5. Tag each candidate with one of:
+   - **Confirmed applicable** — table says yes. Enrich the talking point with the specific data detail (e.g. blocker app name, payment provider, migration state). Present as action.
+   - **Not applicable** — table says no. Drop and log in the "Filtered out" section with a one-liner of evidence (e.g. "`scripts_shop_migration_daily_snapshot` has no row → never used Scripts").
+   - **No canonical table for premise** — document in the output footer, fall back to transcript inference, tag as "To confirm". **Also:** add a TODO in `references/applicability-tables.md` so v-next covers this topic natively.
+
+**Never skip this step** even for "obviously applicable" items (e.g. a Plus + B2B merchant + a B2B feature). The data might still surprise you — that's the point.
+
+### Step 7. Rank, check applicability, and filter talking points per merchant
+
+Three filters, applied in order: **(a) relevance score**, **(b) applicability check**, **(c) de-dupe**. An item must survive all three.
+
+#### 7a. Relevance score (0-10)
 - +4 if the source item's region includes EMEA (or no region restriction)
 - +3 if service model includes Large (or no restriction)
 - +2 per matching merchant attribute (e.g. POS feature → merchant has POS; Managed Markets → merchant sells cross-border; B2B feature → `is_b2b = true`)
 - +2 if `requestType = Forced Change` (they need to know)
 - +1 if within 14 days of launch/release date
 
-**De-dupe filter:**
+#### 7b. Applicability check (use Step 6.5 results)
+
+Step 6.5 has already run the canonical applicability query for every candidate. This filter just applies the outcome:
+
+- **Confirmed applicable** (Step 6.5 table said yes) → keep. The data detail attached (blocker app name, gateway name, migration state, etc.) becomes part of the talking point.
+- **Not applicable** (Step 6.5 table said no) → drop. Logged in "Filtered out" section with evidence.
+- **No canonical table for premise** → keep only if high-stakes (Forced Change / imminent deadline), phrase as a confirmation question, tag `Applicability: to confirm`. Also ensure a TODO was added to [references/applicability-tables.md](references/applicability-tables.md).
+
+**Never override Step 6.5's "not applicable" verdict based on call transcripts.** Transcripts are for de-dupe (Step 7c), not applicability. If a transcript says one thing and a data table says another, the data wins — but flag the discrepancy in the footer for the CSM to verify in the meeting.
+
+#### 7c. De-dupe filter
 - Embed the talking point title + summary and the merchant's "discussed topics" corpus. If cosine similarity > 0.75, drop it.
 - Also drop if any material keyword (feature name, product name, initiative title) appears literally in the exclusion corpus.
 
-Keep the top 2-3 per merchant. If fewer than 2 survive, surface 1 with a note "(light week for this merchant)".
+Keep the top 2-3 surviving points per merchant. If fewer than 2 survive, surface 1 with a note "(light week for this merchant)". **Never pad with items that failed applicability** — better to show 1 solid point than 3 with one irrelevant one.
 
 ### Step 8. Enrich with numbers
 
@@ -181,15 +222,20 @@ Hey {first name} — here's what's worth bringing up this week, filtered to what
 
 1. **{Initiative title}** ({requestType})
    Why it matters for {Merchant}: {1-2 lines}
+   Applicability: {Confirmed — {evidence} | To confirm — {what to verify in-meeting}}
    Numbers: {benchmark} · {merchant-specific stat}
    Next step: {engagement plan link or slack channel}
 
 2. **{Changelog entry title}** (shipped {date})
    Why it matters: {1-2 lines tied to merchant attributes}
+   Applicability: {Confirmed — {evidence} | To confirm — {…}}
    Link: {url}
 
 ### Already covered (last 90d) — skipped
 - {bullet list, max 5 items} _(so the CSM knows we're not repeating)_
+
+### Filtered out — not applicable
+- {initiative} — {one-liner evidence, e.g. "Already migrated to Markets 2.0 on 1 Apr (per Mar 28 call)"} _(optional; omit section if empty)_
 
 ### Deep dive
 👉 [Open CSM Pulse for {Merchant}](https://csm-pulse.quick.shopify.io/?account={account_id})
@@ -218,6 +264,7 @@ End with:
 |-------|------|
 | BigQuery queries (portfolio, attributes, history) | [references/queries.md](references/queries.md) |
 | Candidate sources & their schemas | [references/sources.md](references/sources.md) |
+| **Applicability tables** (canonical per-talking-point BigQuery sources) | [references/applicability-tables.md](references/applicability-tables.md) |
 
 ---
 
@@ -236,3 +283,16 @@ End with:
 - **Scheduled Monday delivery** — v1 is on-demand (`/product-strategy`). v2 will auto-run Monday morning if the CSM opts in via `/notifications`.
 - **Benchmark library** — v1 pulls from initiative `whyItMatters` and changelog. A dedicated benchmark doc/deck would make v2 stronger — ask Elena to point at one.
 - **Same-day meetings** — meetings today may not have transcripts yet in BigQuery. Live Google Calendar + Drive fallback covers this but only for meetings that have already happened.
+
+## Changelog
+
+- **2026-04-22 (later still)** — Promoted applicability from transcript-inference to **canonical BigQuery tables**. Maya ran the actual queries and found the skill had been wrong about which merchants needed Markets migration, Scripts deprecation, PayPal SOAP→REST, and Active Merchant sunset — the call transcripts didn't say or said the wrong thing. New mandatory **Step 6.5** looks up each talking point in [references/applicability-tables.md](references/applicability-tables.md) and runs its canonical query (e.g. `markets_api_migration_shop_status_latest.has_markets_home_flag`) before any relevance scoring happens. Step 7b is now a pass-through of those results. Maintenance rule: new talking-point patterns without a canonical table must be added to the reference file — no silent transcript fallback.
+
+- **2026-04-22 (later)** — Added **applicability check** (Step 7b) after Maya flagged that talking points were being surfaced without checking if the merchant had already done the thing (e.g. New Markets migration for a merchant who's already migrated). Skill now verifies each candidate's implicit premise against call corpus + merchant attributes, and either (a) keeps with "Confirmed" evidence, (b) keeps high-stakes unverified items as "To confirm" questions, or (c) drops with a one-liner in a new "Filtered out" footer section. Output template updated accordingly. (_Superseded 2026-04-22 later still — transcript inference replaced by canonical tables._)
+
+- **2026-04-22** — Patched after first dry run (Maya Marks):
+  - Step 1: documented `dw_query` named-parameter limitation + sanitization rule for string interpolation.
+  - Step 3: replaced non-standard `LIKE ANY (SELECT ...)` with `EXISTS (SELECT 1 ...)` for BigQuery compatibility.
+  - Step 5.4: flagged `MESSAGE_CONTENTS` policy-tag 403 for IAP roles on `sales_emails.subject/body` — added fallback to touchpoints + non-content columns.
+  - Step 6.1: tightened initiative status filter (drop `On Hold`, `Deferred / Declined`, `Inbox`, `In Triage` in addition to `Done`/`Completed`).
+  - Step 6.2: added chunked-parsing strategy for the 2.5MB changelog feed.
