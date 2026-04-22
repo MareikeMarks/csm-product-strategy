@@ -40,6 +40,8 @@ The skill always runs for the person triggering it — never for someone else, n
    GROUP BY csm_name, csm_manager_name, service_model, csm_region
    LIMIT 1
    ```
+
+   ⚠️ **Parameter-binding gotcha:** The `dw_query` tool in Qlaw **does not support named parameters** (`@csm_name` etc.) — it returns `"Named parameters are not supported"`. Interpolate the value into the SQL string after **strict sanitization**: strip everything except letters, spaces, hyphens, periods, apostrophes (names only), then wrap in single quotes and escape any embedded quote. For IDs (account_id etc.), allow only `[A-Za-z0-9_-]`. Never accept raw user input into SQL without this scrub.
 3. If `fullName` doesn't match any `csm_name`, try variations (first.last → "First Last"). If still no match, ask: "I don't see a portfolio assigned to {fullName}. Are you running this for another CSM, or is your assignment not yet synced?" — then run with their answer or stop.
 4. If a manager is running it (e.g. Elena Garcia appears as `csm_manager_name` but not `csm_name`), ask which CSM on their team to pull for. Never silently aggregate across a team.
 
@@ -69,7 +71,10 @@ JOIN `shopify-dw.sales.sales_account_customer_success_manager_assignment` a
 WHERE LOWER(a.csm_name) = LOWER(@csm_name)
   AND a.valid_from <= CURRENT_DATE() AND a.valid_to >= CURRENT_DATE()
   AND (LOWER(s.domain_clean) IN UNNEST(@domains)
-       OR LOWER(s.website) LIKE ANY (SELECT CONCAT('%', d, '%') FROM UNNEST(@domains) d))
+       OR EXISTS (
+         SELECT 1 FROM UNNEST(@domains) d
+         WHERE LOWER(s.website) LIKE CONCAT('%', d, '%')
+       ))
 ```
 
 If a meeting has no matching account in the portfolio:
@@ -110,6 +115,12 @@ Pull the last **90 days** of:
 
 4. **Email subjects + cleaned bodies** — `shopify-dw.sales.sales_emails` where `primary_salesforce_account_id = @account_id` and `delivered_at >= 90 days ago`. Only outbound or two-way threads (skip scale outreach: `is_scale_outreach = FALSE`).
 
+   ⚠️ **IAP-role access limitation:** `subject` / `cleaned_subject` / `body` are protected by the `SHOPIFY_PRIVACY_ANNOTATIONS : MESSAGE_CONTENTS` policy tag. CSMs running via IAP (most of us) will get `403 Access Denied` on these columns. **Always try the query first** — if it fails with the privacy-tag error, fall back to:
+   - Source #5 (touchpoint rollup) for coverage-only signal, and
+   - Query just the non-content columns: `delivered_at`, `is_inbound`, `is_scale_outreach`, `primary_salesforce_account_id`, thread/counterpart IDs — to know *that* email happened without *what* it said.
+   
+   Document the degraded corpus in the output caveat block so the CSM knows de-dupe is call-only.
+
 5. **Touchpoint rollup** — `shopify-dw.sales.sales_account_touchpoints` for coverage sanity check.
 
 **Live fallback via Google Calendar** — for very recent meetings (last 48 hours) that may not be in BigQuery yet, fetch the calendar event directly. Google Meet attaches the transcript doc, recording, and AI summary to the event. Call `events.get` with the event ID, then read `conferenceData.notes` or the attached Drive doc via `drive.files.get` + `documents.get`. Use `drive.readonly` scope.
@@ -126,11 +137,13 @@ Three sources, all pulled fresh each run:
    - `title`, `summary`, `whyItMatters`
    - `requestType` (Forced Change / Early Access / New Product / Geo Expansion / Adoption / Pricing)
    - `regions`, `serviceModels` — filter by the CSM's region (EMEA) and service model (Large)
-   - `status` — keep only `In Progress`, `Upcoming`, `Active`. Skip `Done`/`Completed`.
+   - `status` — **keep only** `In Execution`, `Approved`, `In Progress`, `Upcoming`, `Active`. **Drop** `Done`, `Completed`, `On Hold`, `Deferred / Declined`, `Inbox`, `In Triage` (these are either already-shipped or not-yet-ready; surfacing them generates noisy talking points that don't have an engagement plan the CSM can action). Also respect `displayMode: "completed"`.
    - `msmStartDate`/`msmEndDate` — keep items active this week or launching in the next 4 weeks
    - `engagementPlanLink`, `slackChannel` — include in output
 
-2. **Shopify Changelog** — fetch `https://shopify.dev/changelog/feed.xml`. Parse the RSS. Keep entries from the last **14 days**. Each entry has `title`, `description`, `pubDate`, `link`, and category tags.
+2. **Shopify Merchant Changelog** — fetch `https://changelog.shopify.com/feed`. This is the **merchant-facing** product changelog (Checkout, POS, Analytics, B2B, etc.) — **not** `shopify.dev/changelog` which is the API/developer changelog and irrelevant to most CSM conversations. The feed is **~1.6MB** of XML — don't JSON-parse or DOM-parse the whole thing. Fetch with `save_as`, then:
+   1. Split on `</item>` and keep only entries whose `<pubDate>` falls in the last 14 days (regex match on the first ~500 chars of each chunk).
+   2. Parse *just* the surviving entries to extract `title`, `description` (CDATA), `pubDate`, `link`, `<category>` tags (Checkout, POS, Markets, B2B, Analytics, etc. — match these to merchant attributes).
 
 3. **CSM Pulse** — per-merchant Pulse page at `https://csm-pulse.quick.shopify.io/?account={account_id}` (the Pulse app generates AI summaries per merchant on demand, not a static feed). Include a direct link per merchant in the output so the CSM can deep-dive if a talking point lands.
 
@@ -236,3 +249,12 @@ End with:
 - **Scheduled Monday delivery** — v1 is on-demand (`/product-strategy`). v2 will auto-run Monday morning if the CSM opts in via `/notifications`.
 - **Benchmark library** — v1 pulls from initiative `whyItMatters` and changelog. A dedicated benchmark doc/deck would make v2 stronger — ask Elena to point at one.
 - **Same-day meetings** — meetings today may not have transcripts yet in BigQuery. Live Google Calendar + Drive fallback covers this but only for meetings that have already happened.
+
+## Changelog
+
+- **2026-04-22** — Patched after first dry run (Maya Marks):
+  - Step 1: documented `dw_query` named-parameter limitation + sanitization rule for string interpolation.
+  - Step 3: replaced non-standard `LIKE ANY (SELECT ...)` with `EXISTS (SELECT 1 ...)` for BigQuery compatibility.
+  - Step 5.4: flagged `MESSAGE_CONTENTS` policy-tag 403 for IAP roles on `sales_emails.subject/body` — added fallback to touchpoints + non-content columns.
+  - Step 6.1: tightened initiative status filter (drop `On Hold`, `Deferred / Declined`, `Inbox`, `In Triage` in addition to `Done`/`Completed`).
+  - Step 6.2: added chunked-parsing strategy for the 2.5MB changelog feed.
