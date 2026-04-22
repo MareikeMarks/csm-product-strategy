@@ -1,0 +1,238 @@
+---
+name: product-strategy
+description: Weekly Monday digest of product strategy talking points for a Large Accounts CSM, matched to the meetings they have that week. For each merchant the CSM will meet with, surfaces relevant launches, initiatives, and product priorities filtered by merchant attributes (GMV, region, B2B/DTC, POS, plan, vertical) and de-duplicated against topics already discussed with that merchant via email, calls, and meeting transcripts. Use when a CSM triggers /product-strategy, asks for "weekly talking points", "what should I talk to my merchants about this week", or "product strategy digest".
+triggers:
+  - /product-strategy
+---
+
+# /product-strategy — Weekly Merchant Talking Points
+
+## Purpose
+Help the CSM running this skill walk into every meeting that week with the 2-3 most relevant product strategy topics for that specific merchant, with practical numbers and an explicit check that nothing has already been covered.
+
+## Who runs this
+A Large Accounts CSM, on Monday morning (or any day — on-demand). The skill scopes everything to the logged-in CSM's own portfolio, meetings, emails, and calls. It never reads another CSM's data and never posts anything externally without confirmation.
+
+Currently rolled out to the 8 Large Accounts EMEA CSMs on Elena Garcia's team: Adam Finan, Adrien Briel, Claudia Slutzkin, Debora Arieta, Maya Marks, Roger Herbert, Timea Gremsperger, Vicki Crowe. The same skill works for any CSM in the assignment table — no per-user config needed.
+
+## Required access
+- BigQuery (`shopify-dw`) — portfolio, merchant attributes, activity history
+- Google Calendar (`calendar.readonly`) — upcoming meetings
+- Google Drive (`drive.readonly`) — optional, Meet transcripts as fallback
+
+Call `auth_request` for these scopes on first run if not already granted.
+
+---
+
+## Workflow — execute in order
+
+### Step 1. Identify the running CSM
+
+The skill always runs for the person triggering it — never for someone else, never for a whole team.
+
+1. Call `user_info` to get `userEmail` and `fullName` of the person running the skill.
+2. Query the assignment table to confirm they're a CSM and pull their identity:
+   ```sql
+   SELECT csm_name, csm_manager_name, service_model, csm_region
+   FROM `shopify-dw.sales.sales_account_customer_success_manager_assignment`
+   WHERE LOWER(csm_name) = LOWER(@csm_name)
+     AND valid_from <= CURRENT_DATE() AND valid_to >= CURRENT_DATE()
+   GROUP BY csm_name, csm_manager_name, service_model, csm_region
+   LIMIT 1
+   ```
+3. If `fullName` doesn't match any `csm_name`, try variations (first.last → "First Last"). If still no match, ask: "I don't see a portfolio assigned to {fullName}. Are you running this for another CSM, or is your assignment not yet synced?" — then run with their answer or stop.
+4. If a manager is running it (e.g. Elena Garcia appears as `csm_manager_name` but not `csm_name`), ask which CSM on their team to pull for. Never silently aggregate across a team.
+
+### Step 2. Pull the CSM's merchant meetings for the week
+
+Call Google Calendar for the CSM's primary calendar, this week (Monday 00:00 through Friday 23:59 local). Use `events.list` on `primary`.
+
+Filter to merchant meetings by excluding:
+- Internal 1:1s (attendees all `@shopify.com`)
+- Focus time / blocks (no external attendees)
+- Standing team syncs (recurring, title contains "standup", "team", "pod")
+
+For each remaining event, extract:
+- Event title, start time, duration
+- External attendee email domains (e.g. `@bodyshop.com`)
+- Any agenda/description text
+
+### Step 3. Match meetings to merchant accounts
+
+For each external domain, resolve to a `salesforce_account_id` in the CSM's current portfolio:
+
+```sql
+SELECT s.account_id, s.name, s.domain_clean, s.website
+FROM `shopify-dw.sales.sales_accounts` s
+JOIN `shopify-dw.sales.sales_account_customer_success_manager_assignment` a
+  ON a.salesforce_account_id = s.account_id
+WHERE LOWER(a.csm_name) = LOWER(@csm_name)
+  AND a.valid_from <= CURRENT_DATE() AND a.valid_to >= CURRENT_DATE()
+  AND (LOWER(s.domain_clean) IN UNNEST(@domains)
+       OR LOWER(s.website) LIKE ANY (SELECT CONCAT('%', d, '%') FROM UNNEST(@domains) d))
+```
+
+If a meeting has no matching account in the portfolio:
+- Try fuzzy match on the event title against `s.name`
+- If still no match, list the meeting under an "Unmatched meetings" section and skip content generation for it
+
+### Step 4. Pull merchant attributes for each matched account
+
+See [references/queries.md](references/queries.md) for the full attribute query. Key fields used for relevance matching:
+
+| Attribute | Source column | Used to match |
+|-----------|---------------|---------------|
+| GMV | `annual_total_revenue_usd` | size-gated features, pricing changes |
+| Region / country | `account_subregion`, `billing_country` | geo expansion, Managed Markets |
+| Plan | `plan_name`, `plus_status` | Plus-specific features |
+| B2B / DTC / Retail | `account_priority_*`, `is_b2b`/`is_d2c`/`is_retail` from `sales_transcripts_account_attributes` | B2B, POS, Retail releases |
+| POS | `pos_solution`, `pos_platform` | POS launches, retail features |
+| Vertical / industry | `industry`, `territory_vertical` | vertical-specific launches |
+| In-launch | `is_in_launch` | onboarding-phase content |
+| Risk | `why_at_risk` | risk-relevant retention content |
+
+### Step 5. Pull prior discussion history per merchant
+
+Goal: know what's already been covered so we don't repeat it.
+
+Pull the last **90 days** of:
+
+1. **Calls, transcripts & Google Meet summaries** — `shopify-dw.sales.sales_calls_v1` (primary source). This table consolidates Salesloft calls and Google Meet recordings. Each row has:
+   - `transcript_summary.text` — Google-generated meeting summary
+   - `transcript_details` — full structured transcript (array of speaker/text blocks)
+   - `call_title`, `event_start`, `call_duration_minutes`, `call_sentiment`, `call_disposition`
+   - `has_transcript` — quick filter
+   - `event_id` — matches the Google Calendar event ID (useful for cross-referencing)
+
+2. **Extracted merchant goals** — `shopify-dw.sales.sales_transcript_extracted_merchant_goals` (Gong-era extractions, partial coverage — still useful when present)
+
+3. **Extracted pain points** — `shopify-dw.sales.sales_transcript_extracted_merchant_pain_points` (same caveat)
+
+4. **Email subjects + cleaned bodies** — `shopify-dw.sales.sales_emails` where `primary_salesforce_account_id = @account_id` and `delivered_at >= 90 days ago`. Only outbound or two-way threads (skip scale outreach: `is_scale_outreach = FALSE`).
+
+5. **Touchpoint rollup** — `shopify-dw.sales.sales_account_touchpoints` for coverage sanity check.
+
+**Live fallback via Google Calendar** — for very recent meetings (last 48 hours) that may not be in BigQuery yet, fetch the calendar event directly. Google Meet attaches the transcript doc, recording, and AI summary to the event. Call `events.get` with the event ID, then read `conferenceData.notes` or the attached Drive doc via `drive.files.get` + `documents.get`. Use `drive.readonly` scope.
+
+Build a "discussed topics" string per merchant — concat call summaries + transcript excerpts + goals + pain points + email subjects + key phrases from email bodies. This is the **exclusion corpus**.
+
+Coverage across Elena's team: 224 of 285 accounts (~79%) have calls in the last 90 days, 432 transcripts total. Emails cover ~97%. If a merchant has zero data in all sources, flag it: "No recent interaction signal — talking points may repeat things already covered".
+
+### Step 6. Pull the candidate talking points
+
+Three sources, all pulled fresh each run:
+
+1. **CSM Product Priorities** — fetch `https://csm-product-priorities.quick.shopify.io/data/initiatives.json`. Each item has:
+   - `title`, `summary`, `whyItMatters`
+   - `requestType` (Forced Change / Early Access / New Product / Geo Expansion / Adoption / Pricing)
+   - `regions`, `serviceModels` — filter by the CSM's region (EMEA) and service model (Large)
+   - `status` — keep only `In Progress`, `Upcoming`, `Active`. Skip `Done`/`Completed`.
+   - `msmStartDate`/`msmEndDate` — keep items active this week or launching in the next 4 weeks
+   - `engagementPlanLink`, `slackChannel` — include in output
+
+2. **Shopify Changelog** — fetch `https://shopify.dev/changelog/feed.xml`. Parse the RSS. Keep entries from the last **14 days**. Each entry has `title`, `description`, `pubDate`, `link`, and category tags.
+
+3. **CSM Pulse** — per-merchant Pulse page at `https://csm-pulse.quick.shopify.io/?account={account_id}` (the Pulse app generates AI summaries per merchant on demand, not a static feed). Include a direct link per merchant in the output so the CSM can deep-dive if a talking point lands.
+
+### Step 7. Rank & filter talking points per merchant
+
+For each matched merchant, score each candidate talking point:
+
+**Relevance score (0-10):**
+- +4 if the source item's region includes EMEA (or no region restriction)
+- +3 if service model includes Large (or no restriction)
+- +2 per matching merchant attribute (e.g. POS feature → merchant has POS; Managed Markets → merchant sells cross-border; B2B feature → `is_b2b = true`)
+- +2 if `requestType = Forced Change` (they need to know)
+- +1 if within 14 days of launch/release date
+
+**De-dupe filter:**
+- Embed the talking point title + summary and the merchant's "discussed topics" corpus. If cosine similarity > 0.75, drop it.
+- Also drop if any material keyword (feature name, product name, initiative title) appears literally in the exclusion corpus.
+
+Keep the top 2-3 per merchant. If fewer than 2 survive, surface 1 with a note "(light week for this merchant)".
+
+### Step 8. Enrich with numbers
+
+For each surviving talking point, add:
+
+- **Benchmark** — pull from `whyItMatters` in the initiative or from the changelog description. If none, omit rather than fabricate.
+- **Merchant-specific number** — one relevant stat from `sales_accounts` or a follow-up BigQuery. Examples:
+  - Managed Markets → "{merchant} currently ships to {billing_country}; {annual_total_revenue_usd} ARR"
+  - B2B → "{merchant} has B2B priority = {account_priority_b2b}"
+  - POS → "{merchant} currently on {pos_solution}"
+- Never invent numbers. Use `[check live]` if a number isn't available.
+
+### Step 9. Render the output
+
+Structure as a Monday-morning briefing. One section per meeting, in chronological order.
+
+```markdown
+# Product Strategy — Week of {Monday date}
+
+Hey {first name} — here's what's worth bringing up this week, filtered to what's new and not-yet-discussed.
+
+---
+
+## 📅 Monday, {date} — {time} — {Merchant Name}
+**Meeting:** {event title}
+**Context:** {plan_name}, {account_subregion}, {annual_total_revenue_usd} ARR{, B2B/DTC tags if set}
+
+### Talking points
+
+1. **{Initiative title}** ({requestType})
+   Why it matters for {Merchant}: {1-2 lines}
+   Numbers: {benchmark} · {merchant-specific stat}
+   Next step: {engagement plan link or slack channel}
+
+2. **{Changelog entry title}** (shipped {date})
+   Why it matters: {1-2 lines tied to merchant attributes}
+   Link: {url}
+
+### Already covered (last 90d) — skipped
+- {bullet list, max 5 items} _(so the CSM knows we're not repeating)_
+
+### Deep dive
+👉 [Open CSM Pulse for {Merchant}](https://csm-pulse.quick.shopify.io/?account={account_id})
+
+---
+
+## 📅 Tuesday, {date} — {time} — {Next Merchant}
+...
+```
+
+End with:
+- **Unmatched meetings** (external meetings we couldn't resolve to a portfolio account) — list them so the CSM can correct us.
+- **This week's cross-portfolio highlights** (2-3 items that matter for the whole book, e.g. Forced Changes affecting every merchant).
+
+### Step 10. Save & deliver
+
+1. Write the digest to `/product-strategy/{YYYY-MM-DD}.md` (Monday of the week) in the CSM's own VFS.
+2. Offer to: (a) open a preview in the side panel, (b) email the digest to the CSM themselves, (c) save a copy to their Second Brain if they have one.
+3. Never post to Slack, never email the merchant, never share with another CSM or with the CSM's manager without explicit confirmation from the CSM running the skill.
+
+---
+
+## Reference files
+
+| Topic | File |
+|-------|------|
+| BigQuery queries (portfolio, attributes, history) | [references/queries.md](references/queries.md) |
+| Candidate sources & their schemas | [references/sources.md](references/sources.md) |
+
+---
+
+## Rules (must follow)
+
+- **Accuracy over completeness.** If a number isn't verified, write `[check live]` — do not invent.
+- **Always de-dupe.** If the merchant already discussed it in the last 90d (email subject match or semantic similarity > 0.75), drop it.
+- **Never post externally without confirmation.** Slack, email-to-merchant, etc. all require explicit OK from the CSM.
+- **Respect pod/team boundaries.** Only surface merchants in the running CSM's portfolio. Never cross-attribute.
+- **EMEA / Large Accounts first.** When filtering sources, prefer items tagged EMEA + Large. Include "All Regions" / "All Service Models" items too.
+- **No fabricated dates.** If a launch date is unclear, say "date TBD", don't guess.
+
+## Known gaps (v1)
+
+- **Upcoming Weekly Releases (Data Studio)** — no public API, not yet integrated. Elena to share underlying source if available, otherwise the CSM can link their own.
+- **Scheduled Monday delivery** — v1 is on-demand (`/product-strategy`). v2 will auto-run Monday morning if the CSM opts in via `/notifications`.
+- **Benchmark library** — v1 pulls from initiative `whyItMatters` and changelog. A dedicated benchmark doc/deck would make v2 stronger — ask Elena to point at one.
+- **Same-day meetings** — meetings today may not have transcripts yet in BigQuery. Live Google Calendar + Drive fallback covers this but only for meetings that have already happened.
